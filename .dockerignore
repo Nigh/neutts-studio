@@ -1,0 +1,15 @@
+**
+!app.py
+!engine.py
+!static/
+!static/**
+!models/
+!models/prepare.py
+!models/*.gguf
+!models/config.json
+!models/LICENSE
+!models/THIRD_PARTY_NOTICES.md
+!models/licenses/
+!models/licenses/Apache-2.0.txt
+!models/japanese/
+!models/japanese/*

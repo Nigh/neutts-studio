@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NeuTTS Studio · 语音工作台</title>
+  <link rel="icon" href="/static/mark.svg">
+  <link rel="stylesheet" href="/static/style.css">
+  <script defer src="/static/app.js"></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" class="icons" aria-hidden="true">
+    <symbol id="wave" viewBox="0 0 24 24"><path d="M3 10v4m4.5-9v14M12 8v8m4.5-13v18M21 9v6"/></symbol>
+    <symbol id="library" viewBox="0 0 24 24"><path d="M4 4v16M9 4v16M14 4v16m3-15 4 14"/></symbol>
+    <symbol id="key" viewBox="0 0 24 24"><path d="M14 14a6 6 0 1 0-4-4l-7 7v4h4v-3h3v-3h3z"/><circle cx="16" cy="8" r="1"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M4 16a2 2 0 0 1-1-2V5a2 2 0 0 1 2-2h9q1.5 0 2 1.5"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+    <symbol id="exit" viewBox="0 0 24 24"><path d="M10 4H4v16h6m-1-8h12m-5-5 5 5-5 5"/></symbol>
+    <symbol id="add" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></symbol>
+    <symbol id="mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v4"/></symbol>
+    <symbol id="upload" viewBox="0 0 24 24"><path d="M12 15V3m-5 5 5-5 5 5M4 16v5h16v-5"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="m7 4 13 8-13 8z"/></symbol>
+    <symbol id="edit" viewBox="0 0 24 24"><path d="m4 16 13-13 4 4-13 13-5 1zm10-10 4 4"/></symbol>
+    <symbol id="trash" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3m-10 0 1 15h12l1-15m-9 4v7m4-7v7"/></symbol>
+  </svg>
+
+  <main id="gate">
+    <div class="welcome panel">
+      <div class="cover">
+        <div class="brand"><img src="/static/mark.svg" alt="">NeuTTS Studio</div>
+        <canvas id="ribbon" width="960" height="640" aria-hidden="true"></canvas>
+        <div class="caption"><b>语音工作台</b><span>NeuTTS Mini 1</span></div>
+      </div>
+      <form id="login" method="post">
+        <h1>管理员登录</h1>
+        <label for="admin">管理员 Token</label>
+        <input id="admin" type="password" required autocomplete="current-password" placeholder="粘贴管理员 Token" autofocus>
+        <p class="error" role="alert"></p>
+        <button class="primary">进入工作台<svg aria-hidden="true"><use href="#arrow"/></svg></button>
+        <div class="instructions">
+          <p>在项目目录执行以下命令获取 Token</p>
+          <div class="command"><code id="docker">docker compose exec studio cat /data/admin.token</code><button type="button" class="icon" data-copy="docker" aria-label="复制命令" title="复制命令"><svg aria-hidden="true"><use href="#copy"/></svg></button></div>
+          <small role="status"></small>
+        </div>
+      </form>
+    </div>
+  </main>
+
+  <div id="studio" hidden>
+    <header>
+      <div class="wrap row">
+        <div class="brand"><img src="/static/mark.svg" alt="">NeuTTS Studio</div>
+        <nav aria-label="工作台">
+          <button data-page="speech" aria-current="page"><svg aria-hidden="true"><use href="#wave"/></svg>语音合成</button>
+          <button data-page="libraryPage"><svg aria-hidden="true"><use href="#library"/></svg>音色库</button>
+          <button data-page="tokensPage"><svg aria-hidden="true"><use href="#key"/></svg>API Token</button>
+        </nav>
+        <button class="quiet" id="logout"><svg aria-hidden="true"><use href="#exit"/></svg>退出</button>
+      </div>
+    </header>
+    <main class="wrap workspace">
+      <section id="speech">
+        <div class="row title"><h1>语音合成</h1><span class="model"><svg aria-hidden="true"><use href="#wave"/></svg>NeuTTS Mini 1</span></div>
+        <form class="composer" id="synthesize">
+          <div class="panel editor">
+            <div class="row"><label for="text">合成文本</label><button class="quiet" id="example" type="button">填入示例</button></div>
+            <textarea id="text" required maxlength="300" placeholder="输入要朗读的内容…"></textarea>
+            <div class="row"><span>单次最多生成 30 秒</span><span id="counter">0 / 300</span></div>
+          </div>
+          <div class="panel settings stack">
+            <div class="row"><label for="voice">音色</label><button class="quiet create" type="button"><svg aria-hidden="true"><use href="#add"/></svg>新建音色</button></div>
+            <select id="voice" required></select>
+            <label for="language">朗读语言</label>
+            <select id="language"></select>
+            <p class="error" role="alert"></p>
+            <button class="primary" id="generate"><svg aria-hidden="true"><use href="#wave"/></svg><span>合成语音</span></button>
+          </div>
+        </form>
+        <div class="panel output row">
+          <div><h2>合成结果</h2><small id="resultName" role="status">合成后可试听或下载 WAV</small></div>
+          <div class="baseline" aria-hidden="true" id="baseline"></div>
+          <audio id="result" aria-label="合成结果" controls hidden></audio>
+          <a class="button" id="downloadWav" hidden download="neutts.wav"><svg aria-hidden="true"><use href="#download"/></svg>下载 WAV</a>
+        </div>
+      </section>
+
+      <section id="libraryPage" hidden>
+        <div class="row title"><h1>音色库</h1><button class="primary create"><svg aria-hidden="true"><use href="#add"/></svg>新建音色</button></div>
+        <div id="audition" class="panel row" hidden><strong id="previewName" role="status"></strong><audio id="preview" controls aria-label="音色试听" hidden></audio><p role="alert" class="error"></p></div>
+        <h2>我的音色</h2>
+        <div class="voices" id="mine"></div>
+        <h2>内置音色</h2>
+        <div class="voices" id="builtins"></div>
+        <template id="voiceCard">
+          <article class="panel">
+            <div class="voiceInfo"><div class="swatch" aria-hidden="true"><svg><use href="#wave"/></svg></div><div><h3></h3><small></small></div></div>
+            <div class="row actions">
+              <button class="listen"><svg aria-hidden="true"><use href="#play"/></svg>试听</button>
+              <button class="choose">选用</button>
+              <button class="icon rename" aria-label="改名" title="改名"><svg aria-hidden="true"><use href="#edit"/></svg></button>
+              <button class="icon danger delete" aria-label="删除" title="删除"><svg aria-hidden="true"><use href="#trash"/></svg></button>
+            </div>
+          </article>
+        </template>
+      </section>
+
+      <section id="tokensPage" hidden>
+        <div class="title"><h1>API Token</h1><p>仅可查看音色列表和合成语音。每个应用建议使用独立的 Token。</p></div>
+        <div class="panel tokens">
+          <form id="addToken" class="row">
+            <label for="tokenName">Token 名称</label><input id="tokenName" required maxlength="48" placeholder="例如：播客工具">
+            <button class="primary"><svg aria-hidden="true"><use href="#add"/></svg>创建 Token</button>
+          </form>
+          <p class="error" id="tokenError" role="alert"></p>
+          <div id="tokens"></div>
+        </div>
+        <div class="panel snippet">
+          <div class="row"><h2>请求示例</h2><button class="quiet" data-copy="curl"><svg aria-hidden="true"><use href="#copy"/></svg>复制示例</button></div>
+          <p>先将 API Token 存入环境变量 <code>NEUTTS_TOKEN</code>。示例使用合成页选中的音色。</p>
+          <pre id="curl"></pre><small role="status"></small>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="newVoice" aria-labelledby="newTitle">
+    <form id="voiceForm" class="stack">
+      <h2 id="newTitle">新建音色</h2>
+      <div class="row fields">
+        <label>音色名称<input name="name" required maxlength="48" placeholder="例如：小林"></label>
+        <label>录音语言<select id="sourceLanguage" name="language"></select></label>
+      </div>
+      <div class="source">
+        <strong>参考音频</strong><p>单人清晰说话，建议 5–8 秒，允许 2–20 秒。</p>
+        <div class="row">
+          <button id="uploadFile" type="button"><svg aria-hidden="true"><use href="#upload"/></svg>上传音频</button>
+          <input type="file" id="file" accept="audio/*" hidden>
+          <button type="button" id="record"><svg aria-hidden="true"><use href="#mic"/></svg><span>开始录音</span></button>
+        </div>
+        <small id="micNote"></small><small role="status" id="audioStatus"></small>
+        <audio id="reference" controls hidden aria-label="参考音频预览"></audio>
+      </div>
+      <label>逐字稿<textarea name="transcript" required maxlength="500" rows="3" placeholder="逐字填写音频中的原话，包括停顿处的标点"></textarea></label>
+      <label class="consent"><input type="checkbox" name="consent" value="true" required>这是我的声音，或我已获得本人授权使用此声音。</label>
+      <p class="error" role="alert"></p>
+      <div class="row footer"><button type="button" class="cancel">取消</button><button class="primary" id="saveVoice">创建音色</button></div>
+    </form>
+  </dialog>
+  <dialog id="action" aria-labelledby="actionTitle">
+    <form id="actionForm" class="stack">
+      <h2 id="actionTitle"></h2><p id="actionDetail"></p>
+      <label id="renameLabel">音色名称<input required maxlength="48" id="newName"></label>
+      <p class="error" role="alert"></p>
+      <div class="row footer"><button type="button" class="cancel">取消</button><button id="confirm"></button></div>
+    </form>
+  </dialog>
+  <dialog id="secret" aria-labelledby="secretTitle">
+    <h2 id="secretTitle">API Token 已创建</h2>
+    <p>完整 Token 仅显示这一次，请立即复制并妥善保存。</p>
+    <code id="plain"></code><small role="status"></small>
+    <div class="row footer"><button class="cancel">关闭</button><button class="primary" data-copy="plain"><svg aria-hidden="true"><use href="#copy"/></svg>复制 Token</button></div>
+  </dialog>
+</body>
+</html>

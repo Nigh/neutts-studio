@@ -1,0 +1,17 @@
+services:
+  studio:
+    image: neutts-studio:local
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${STUDIO_PORT:-8765}:8000"
+    volumes:
+      - studio-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=64m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  studio-data:

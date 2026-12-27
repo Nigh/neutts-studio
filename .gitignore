@@ -1,0 +1,7 @@
+models/*
+!models/prepare.py
+__pycache__/
+.venv/
+.env
+data/
+*.wav
