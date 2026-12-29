@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import warnings
 from collections.abc import Iterator
 from contextlib import closing
@@ -20,6 +21,30 @@ def check_text(text: str | None, language: str) -> None:
         raise ValueError("不支持该语言。")
     if not text or not text.strip() or "\x00" in text:
         raise ValueError("请填写有效的文本或逐字稿。")
+
+
+def _chinese_parts(text: str) -> tuple[str, ...]:
+    # Mini 1 can lose syllable alignment after embedded English. Preserve names
+    # and abbreviations, but give the final Chinese clause its own timing.
+    if not re.search('[a-z]', text):
+        return (text,)
+
+    def separate(match: re.Match) -> str:
+        phrase = match[0]
+        if phrase.isupper() or len(phrase) == 1:
+            return phrase
+        left = match.string[:match.start()].rstrip()
+        right = match.string[match.end():].lstrip()
+        if left and '\u3400' <= left[-1] <= '\u9fff':
+            phrase = '，' + phrase
+        if right and '\u3400' <= right[0] <= '\u9fff':
+            phrase += '，'
+        return phrase
+
+    # Find the break before adding pauses, so we never split on an artificial one.
+    boundary = re.search(r'[，,。！？!?；;\n]\s*(?=[\u3400-\u9fff][^A-Za-z]*$)', text)
+    parts = (text[:boundary.end()], text[boundary.end():]) if boundary else (text,)
+    return tuple(re.sub(r'[A-Za-z]+(?:[ \t]+[A-Za-z]+)*', separate, part) for part in parts)
 
 
 def _recording(wav: bytes) -> tuple[np.ndarray, int]:
@@ -81,14 +106,20 @@ class Engine:
         try:
             with warnings.catch_warnings():
                 warnings.filterwarnings("error", message="the audio stopped at the 30 s limit", category=UserWarning)
-                produced = False
-                with closing(self._tts.infer_stream(text, speaker=voice_id, language=language)) as stream:
-                    for samples in stream:
-                        if samples.size:
-                            produced = True
+                remaining = 30 * 24000
+                parts = _chinese_parts(text) if language == 'zh' else (text,)
+                for part in parts:
+                    before = remaining
+                    with closing(self._tts.infer_stream(part, speaker=voice_id, language=language)) as stream:
+                        for samples in stream:
+                            if not samples.size:
+                                continue
+                            remaining -= samples.size
+                            if remaining < 0:
+                                raise UserWarning("the audio stopped at the 30 s limit")
                             yield np.clip(samples * 32768, -32768, 32767).astype('<i2').tobytes()
-                if not produced:
-                    raise ValueError
+                    if remaining == before:
+                        raise ValueError
         except UserWarning:
             raise ValueError("语音超过单次 30 秒上限，请分段合成。") from None
         except (ValueError, RuntimeError, OSError):

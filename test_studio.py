@@ -12,6 +12,7 @@ from unittest.mock import patch
 import numpy as np
 
 from app import ADMIN_FILE, app, db, engine, generate, now_us, purge_expired
+from engine import _chinese_parts
 
 client = app.test_client()
 root = {'Authorization': 'Bearer ' + ADMIN_FILE.read_text().strip()}
@@ -111,6 +112,24 @@ assert history() == []
 assert request_speech('测试。', language='bad').status_code == 400
 assert request_speech('测试。', voice='missing').status_code == 404
 
+# With this seed even pauses around GitHub leave the audio ending at 合.
+tail = '欢迎体验最新的语音合成'
+mixed = '这是 AI 使用 GitHub 项目完成的语音合成 K2 服务，' + tail
+with patch.object(engine._tts, '_call_seed', return_value=2029914133):
+    old_item = complete(mixed)
+    ending, words = engine._tts.infer_with_words(tail, 'mei', 'zh')
+    assert words[-1].text == 'cheng2.' and words[-1].end - words[-1].start >= 0.20
+    assert playback(old_item).data.endswith(np.clip(ending * 32768, -32768, 32767).astype('<i2').tobytes())
+assert _chinese_parts('使用Open AI合成。') == ('使用，Open AI，合成。',)
+assert _chinese_parts('中文，Docker。AI和K2。') == ('中文，Docker。AI和K2。',)
+with app.app_context():
+    db().execute('UPDATE speech_cache SET stale=1 WHERE id=?', (old_item,))
+assert playback(old_item).status_code == 200
+new_item = complete(mixed)
+assert new_item != old_item and complete(mixed) == new_item
+assert history()[0]['text'] == mixed
+expire(new_item, 0)
+
 sentence = '早上好，今天阳光明媚。'
 response = request_speech(sentence)
 assert response.mimetype == 'application/x-ndjson'
@@ -194,6 +213,9 @@ with patch.object(engine._tts, 'infer_stream', truncated):
 with patch.object(engine._tts, 'infer_stream', lambda *args, **kwargs: (x for x in [np.array([])])):
     error, = map(json.loads, request_speech('空音频。').response)
     assert 'error' in error
+with patch.object(engine._tts, 'infer_stream', side_effect=lambda *a, **kw: (np.ones(24000) for _ in range(16))):
+    events = list(map(json.loads, request_speech('使用Docker测试，不能超过三十秒。').response))
+    assert events[-1] == {'error': '语音超过单次 30 秒上限，请分段合成。'}
 assert history() == before
 print('OK: cache isolation, stream frames, sliding expiry, concurrency, cancellation and truncation')
 

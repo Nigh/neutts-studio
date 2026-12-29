@@ -97,6 +97,14 @@ with app.app_context():
         CREATE INDEX IF NOT EXISTS speech_expiry ON speech_cache(expires_at);
     ''')
     purge_expired()
+    # Keep old recordings playable until successful resynthesis or expiry.
+    with write_transaction() as connection:
+        version = connection.execute('PRAGMA user_version').fetchone()[0]
+        if version == 0:
+            connection.execute('ALTER TABLE speech_cache ADD COLUMN stale INTEGER NOT NULL DEFAULT 0')
+        if version < 2:
+            connection.execute("UPDATE speech_cache SET stale=1 WHERE language='zh' AND text GLOB '*[a-z]*'")
+            connection.execute('PRAGMA user_version=2')
 
 engine = Engine(Path('/models'))
 builtins = {v['id']: v for v in engine.voices}
@@ -263,7 +271,7 @@ def edit_voice(voice_id):
     return '', 204
 
 
-CACHE_KEY = 'scope=? AND voice=? AND language=? AND text=?'
+CACHE_KEY = 'scope=? AND voice=? AND language=? AND text=? AND stale=0'
 
 
 def renew(where, params):
@@ -281,10 +289,9 @@ def store(key, wav):
         if scope not in ('studio', 'api:admin') and not connection.execute(
                 'SELECT 1 FROM tokens WHERE id=?', (scope.removeprefix('api:'),)).fetchone():
             abort(401, '请提供有效的 Bearer Token。')
-        now = now_us()
-        connection.execute(f'DELETE FROM speech_cache WHERE {CACHE_KEY} AND expires_at<=?', (*key, now))
-        return connection.execute('''INSERT INTO speech_cache(scope,voice,language,text,wav,expires_at)
-                                     VALUES(?,?,?,?,?,?)''', (*key, wav, now + DAY_US)).lastrowid
+        # Under the inference lock, a conflicting row can only be stale or expired.
+        return connection.execute('''INSERT OR REPLACE INTO speech_cache(scope,voice,language,text,wav,expires_at)
+                                     VALUES(?,?,?,?,?,?)''', (*key, wav, now_us() + DAY_US)).lastrowid
 
 
 @contextmanager
