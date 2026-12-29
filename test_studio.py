@@ -1,8 +1,16 @@
 """Run inside a fresh image: docker run --rm -i --network none neutts-studio:local python - < test_studio.py"""
+import base64
 import io
+import json
+import warnings
 import wave
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from unittest.mock import patch
 
-from app import ADMIN_FILE, app
+import numpy as np
+
+from app import ADMIN_FILE, app, db, engine, generate, now_us, purge_expired
 
 client = app.test_client()
 root = {'Authorization': 'Bearer ' + ADMIN_FILE.read_text().strip()}
@@ -27,6 +35,151 @@ def speak(voice, text):
     return response.data
 
 
+stream = {**root, 'Accept': 'application/x-ndjson'}
+for method, path in [('POST', 'speech'), ('GET', 'history'), ('GET', 'history/1/wav'), ('POST', 'history/1/play')]:
+    for headers, status in [({}, 401), (user, 403)]:
+        assert client.open('/api/' + path, method=method, headers=headers).status_code == status
+
+
+def history():
+    return app.test_client().get('/api/history', headers=root).json['items']
+
+
+def cached(scope):
+    with app.app_context():
+        return [tuple(row) for row in db().execute('SELECT id,expires_at FROM speech_cache WHERE scope=?', (scope,))]
+
+
+def request_speech(text, voice='mei', language='zh', headers=stream):
+    return app.test_client().post('/api/speech', headers=headers, buffered=False,
+                                  json={'voice': voice, 'text': text, 'language': language})
+
+
+def complete(text, **kwargs):
+    response = request_speech(text, headers=root, **kwargs)
+    assert response.mimetype == 'audio/wav', response.data[:200]
+    return int(response.headers['X-Speech-Id'])
+
+
+def playback(item, play=False):
+    path = f'/api/history/{item}/' + ('play' if play else 'wav')
+    return app.test_client().open(path, method='POST' if play else 'GET', headers=root)
+
+
+def expire(item, when):
+    with app.app_context():
+        db().execute('UPDATE speech_cache SET expires_at=? WHERE id=?', (when, item))
+
+
+def unavailable(item):
+    for play in (True, False):
+        response = playback(item, play)
+        assert response.status_code == 404 and response.json == {'error': '合成结果不存在或已过期。'}
+    assert all(row['id'] != item for row in history())
+
+
+user_scope = 'api:' + created['id']
+payload = {'voice': 'mei', 'text': '你好。', 'scope': 'studio'}
+for headers, scope in [(user, user_scope), (stream, 'api:admin')]:
+    first = client.post('/api/tts', headers=headers, json=payload)
+    assert first.mimetype == 'audio/wav' and 'X-Speech-Id' not in first.headers
+    (item, deadline), = cached(scope)
+    second = client.post('/api/tts', headers=headers, data={**payload, 'text': ' 你好。 ', 'language': 'zh'})
+    assert second.data == first.data
+    (same, renewed), = cached(scope)
+    assert item == same and renewed > deadline
+    unavailable(item)
+assert history() == []
+assert request_speech('测试。', language='bad').status_code == 400
+assert request_speech('测试。', voice='missing').status_code == 404
+
+sentence = '早上好，今天阳光明媚。'
+response = request_speech(sentence)
+assert response.mimetype == 'application/x-ndjson'
+lines = map(json.loads, response.response)
+first = next(lines)
+assert first['pcm'] and not history()
+events = [first, *lines]
+a = events[-1]['done']
+assert len(events) > 2 and isinstance(a, int)
+frames = b''.join(base64.b64decode(event['pcm']) for event in events[:-1])
+wav = playback(a).data
+with wave.open(io.BytesIO(wav)) as audio:
+    assert audio.readframes(audio.getnframes()) == frames
+assert history()[0]['duration'] == len(frames) / 48000
+hit = request_speech(sentence)
+assert hit.mimetype == 'audio/wav' and hit.data == wav and int(hit.headers['X-Speech-Id']) == a
+assert len(history()) == 1
+
+expire(a, now_us() + 60_000_000)
+b = complete('再见。')
+before = history()
+assert [row['id'] for row in before] == [b, a]
+assert playback(a).data == wav and history() == before
+start = now_us()
+assert playback(a, True).data == wav
+end = now_us()
+after = history()
+assert [row['id'] for row in after] == [a, b]
+assert start <= after[0]['expires_at'] - 86_400_000_000 <= end
+assert after[1] == before[0]
+expire(a, now_us())
+unavailable(a)
+fresh = complete(sentence)
+assert fresh not in (a, b)
+expire(b, 0)
+with app.app_context():
+    purge_expired()
+assert [item for item, _ in cached('studio')] == [fresh]
+assert complete(sentence, voice='haruka') != fresh
+assert complete('Hello.', language='en') != complete('Hello.')
+
+# Force both initial lookups to miss before either request can enter the model.
+barrier = Barrier(2, timeout=5)
+
+
+def simultaneous_miss(*args):
+    barrier.wait()
+    return generate(*args)
+
+
+with patch.object(engine, 'synthesize', wraps=engine.synthesize) as infer, \
+        patch('app.generate', simultaneous_miss), ThreadPoolExecutor(2) as pool:
+    def concurrent_speech(_):
+        response = request_speech('并发测试。')
+        return [json.loads(line) for line in response.response]
+    left, right = pool.map(concurrent_speech, range(2))
+    assert left[-1]['done'] == right[-1]['done'] and min(len(left), len(right)) == 1
+    assert infer.call_count == 1
+
+before = history()
+partial = request_speech('中断测试。')
+assert json.loads(next(iter(partial.response)))['pcm']
+with ThreadPoolExecutor(1) as pool:
+    try:
+        assert pool.submit(playback, fresh, True).result(timeout=2).status_code == 200
+    finally:
+        partial.close()
+assert {row['id'] for row in history()} == {row['id'] for row in before}
+complete('中断测试。')
+
+
+def truncated(*args, **kwargs):
+    yield np.ones(120, dtype=np.float32)
+    warnings.warn('the audio stopped at the 30 s limit', UserWarning)
+
+
+before = history()
+with patch.object(engine._tts, 'infer_stream', truncated):
+    pcm, error = map(json.loads, request_speech('截断测试。').response)
+    assert pcm['pcm'] and error == {'error': '语音超过单次 30 秒上限，请分段合成。'}
+with patch.object(engine._tts, 'infer_stream', lambda *args, **kwargs: (x for x in [np.array([])])):
+    error, = map(json.loads, request_speech('空音频。').response)
+    assert 'error' in error
+assert history() == before
+print('OK: cache isolation, stream frames, sliding expiry, concurrency, cancellation and truncation')
+
+
 text = '早上好，今天阳光明媚，适合去公园散步。我们一起出发吧。'
 sample = speak('mei', text)
 speak('haruka', 'こんにちは、いい天気ですね。')
@@ -38,12 +191,36 @@ for audio, status in [(b'not a recording', 400), (sample, 201)]:
     assert response.status_code == status, response.get_json()
 voice = response.get_json()['id']
 url = '/api/voices/' + voice
+custom = complete('你好。', voice=voice)
 assert client.patch(url, headers=user, json={'name': '禁止'}).status_code == 403
 assert client.patch(url, headers=root, json={'name': '新音色'}).status_code == 204
 assert any(v['id'] == voice and v['name'] == '新音色' for v in client.get('/api/voices', headers=user).get_json())
+assert complete('你好。', voice=voice) == custom
 speak(voice, '你好，欢迎使用语音合成。')
-assert client.delete(url, headers=root).status_code == 204
+partial = request_speech('删除音色测试。', voice=voice)
+events = map(json.loads, partial.response)
+assert next(events)['pcm']
+with ThreadPoolExecutor(1) as pool:
+    assert pool.submit(lambda: app.test_client().delete(url, headers=root)).result(timeout=2).status_code == 204
+tail = list(events)
+assert tail[-1] == {'error': '音色不存在。'} and all('done' not in event for event in tail)
+unavailable(custom)
+with app.app_context():
+    assert not db().execute('SELECT 1 FROM speech_cache WHERE voice=?', (voice,)).fetchone()
 assert client.post('/api/tts', headers=user, json={'voice': voice, 'text': text}).status_code == 404
-assert client.delete('/api/tokens/' + created['id'], headers=root).status_code == 204
+# A revocation during inference must win over a late cache insert.
+original = engine.synthesize
+
+
+def revoke_before_commit(*args):
+    yield from original(*args)
+    with ThreadPoolExecutor(1) as pool:
+        revoked = pool.submit(lambda: app.test_client().delete('/api/tokens/' + created['id'], headers=root))
+        assert revoked.result(timeout=2).status_code == 204
+
+
+with patch.object(engine, 'synthesize', revoke_before_commit):
+    assert client.post('/api/tts', headers=user, json={'voice': 'mei', 'text': '撤销。'}).status_code == 401
+assert not cached(user_scope) and cached('api:admin')
 assert client.post('/api/tts', headers=user, json={'voice': 'mei', 'text': text}).status_code == 401
 print('OK: offline synthesis, cloning, voice management, token scopes and revocation')

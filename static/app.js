@@ -40,22 +40,34 @@ let bearer;
 let voices = [];
 let synthesizing = false;
 
-async function api(path, method = 'GET', data) {
-  const headers = { Authorization: `Bearer ${bearer}` };
+const session = new AbortController();
+
+async function requestApi(path, method = 'GET', data, options = {}) {
+  const headers = { ...options.headers, Authorization: `Bearer ${bearer}` };
   if (data && !(data instanceof FormData)) {
     headers['Content-Type'] = 'application/json';
     data = JSON.stringify(data);
   }
   let response;
   try {
-    response = await fetch(`/api/${path}`, { method, headers, body: data, cache: 'no-store', redirect: 'error' });
-  } catch {
+    response = await fetch(`/api/${path}`, {
+      method, headers, body: data, cache: 'no-store', redirect: 'error', signal: options.signal || session.signal,
+    });
+  } catch (error) {
+    if (error.name === 'AbortError') throw error;
     throw new Error('无法连接服务，请检查网络和服务状态。');
   }
   if (!response.ok) {
     const detail = await response.json().catch(() => null);
-    throw new Error(detail?.error || `请求失败（${response.status}）`);
+    const error = new Error(detail?.error || `请求失败（${response.status}）`);
+    error.status = response.status;
+    throw error;
   }
+  return response;
+}
+
+async function api(path, method, data) {
+  const response = await requestApi(path, method, data);
   if (response.status === 204) return;
   return path === 'tts' ? response.blob() : response.json();
 }
@@ -87,9 +99,11 @@ submit($('login'), async () => {
   $('gate').hidden = true;
   $('studio').hidden = false;
   $('text').focus();
+  refreshHistory();
+  clock = setInterval(tick, 1000);
 });
 $('logout').onclick = () => {
-  bearer = null;
+  dispose();
   location.reload();
 };
 
@@ -118,8 +132,8 @@ function showPage(page) {
     if (current) tab.setAttribute('aria-current', 'page');
     else tab.removeAttribute('aria-current');
   }
-  $('result').pause();
-  $('preview').pause();
+  stopPlayback();
+  if (page === 'speech') refreshHistory();
   if (page === 'tokensPage') {
     const voice = selectedVoice();
     const body = { voice: voice.id, language: voice.language, text: languages[voice.language][1] };
@@ -154,7 +168,6 @@ function setAudio(player, blob) {
 function selectedVoice() {
   return voices.find(voice => voice.id === $('voice').value);
 }
-$('voice').onchange = () => { $('language').value = selectedVoice().language; };
 $('text').oninput = () => { $('counter').textContent = `${$('text').value.length} / 300`; };
 $('example').onclick = () => {
   const text = $('text');
@@ -168,37 +181,303 @@ function updateSynthesisButtons() {
   $('generate').disabled = synthesizing;
   for (const button of document.querySelectorAll('.listen')) button.disabled = synthesizing;
 }
-async function speak(voice, text, language) {
+async function withSynthesis(task) {
+  if (synthesizing) return;
   synthesizing = true;
   updateSynthesisButtons();
   try {
-    return await api('tts', 'POST', { voice: voice.id, text, language });
+    return await task();
   } finally {
     synthesizing = false;
     updateSynthesisButtons();
   }
 }
-submit($('synthesize'), async () => {
+
+const rows = new Map();
+let historyRequest = 0;
+let serverOffset = 0;
+let clock;
+
+function countdown(seconds) {
+  const parts = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60];
+  return parts.map(part => String(part).padStart(2, '0')).join(':');
+}
+
+function updateRow(row, position) {
+  const playing = row.id === activeId && !player.paused;
+  const action = playing ? '暂停' : '播放';
+  row.toggle.textContent = action;
+  row.toggle.setAttribute('aria-label', `${action}第 ${row.id} 条语音`);
+  row.range.value = position;
+  row.elapsed.textContent = `${position.toFixed(2)} / ${row.duration.toFixed(2)} 秒`;
+  row.range.setAttribute('aria-valuetext', row.elapsed.textContent);
+}
+
+function createRow(item) {
+  const { id, duration } = item;
+  const node = $('historyRow').content.firstElementChild.cloneNode(true);
+  const row = {
+    id, duration, node, toggle: node.querySelector('.toggle'), range: node.querySelector('input'),
+    elapsed: node.querySelector('.elapsed'), expiry: node.querySelector('.expiry'),
+  };
+  node.querySelector('p').textContent = item.text;
+  row.range.max = duration;
+  row.range.setAttribute('aria-label', `第 ${id} 条语音播放进度`);
+  row.range.oninput = () => {
+    const position = row.range.valueAsNumber;
+    if (id === activeId) player.currentTime = position;
+    updateRow(row, position);
+  };
+  row.toggle.onclick = () => togglePlayback(row);
+  const download = node.querySelector('.download');
+  download.setAttribute('aria-label', `下载 WAV，第 ${id} 条语音`);
+  download.onclick = () => downloadWav(item);
+  updateRow(row, id === activeId ? player.currentTime : 0);
+  rows.set(id, row);
+  return row;
+}
+
+function removeRow(id) {
+  if (id === activeId || id === streamId || id === pendingId) stopPlayback();
+  rows.get(id)?.node.remove();
+  rows.delete(id);
+  $('empty').hidden = rows.size !== 0;
+}
+
+function tick() {
+  const now = performance.now() + serverOffset;
+  let expired = false;
+  for (const row of rows.values()) {
+    const seconds = Math.ceil((row.expires - now) / 1000);
+    if (seconds <= 0) {
+      removeRow(row.id);
+      expired = true;
+    } else {
+      row.expiry.textContent = `${countdown(seconds)} 后过期`;
+    }
+  }
+  if (expired) refreshHistory();
+}
+
+async function refreshHistory() {
+  const request = ++historyRequest;
+  try {
+    const { now, items } = await api('history');
+    if (request !== historyRequest) return;
+    serverOffset = now / 1000 - performance.now();
+    const current = new Set(items.map(item => item.id));
+    for (const id of rows.keys()) if (!current.has(id)) removeRow(id);
+    const list = $('history');
+    items.forEach((item, index) => {
+      const row = rows.get(item.id) || createRow(item);
+      row.expires = item.expires_at / 1000;
+      const name = voices.find(v => v.id === item.voice)?.name || item.voice;
+      row.node.querySelector('h3').textContent = `${name} · ${languages[item.language][0]}`;
+      const before = list.children[index] || null;
+      if (before !== row.node) {
+        if (list.moveBefore && row.node.isConnected) list.moveBefore(row.node, before);
+        else list.insertBefore(row.node, before);
+      }
+    });
+    $('empty').hidden = items.length !== 0;
+    $('historyError').textContent = '';
+    tick();
+  } catch (error) {
+    if (request === historyRequest) $('historyError').textContent = `无法加载最近合成：${error.message}`;
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !$('studio').hidden) refreshHistory();
+});
+
+const player = new Audio();
+const sources = new Set();
+let context;
+let playback = 0;
+let activeId, pendingId, streamId, replayRequest;
+
+function syncPlayer() {
+  const row = rows.get(activeId);
+  if (row) updateRow(row, player.currentTime);
+  $('stop').hidden = player.paused && !sources.size;
+}
+player.ontimeupdate = player.onplay = player.onpause = player.onended = syncPlayer;
+
+function stopPlayback() {
+  playback++;
+  replayRequest?.abort();
+  pendingId = streamId = null;
+  for (const source of sources) source.stop();
+  sources.clear();
+  const previous = rows.get(activeId);
+  activeId = null;
+  setAudio(player, null);
+  if (previous) updateRow(previous, 0);
+  $('preview').pause();
+  $('stop').hidden = true;
+  return playback;
+}
+$('stop').onclick = stopPlayback;
+
+async function startPlayer(sequence) {
+  try {
+    await player.play();
+  } catch (error) {
+    if (sequence === playback && error.name !== 'AbortError') {
+      $('playError').textContent = '无法自动播放，请点击记录中的播放按钮。';
+    }
+  }
+}
+
+function playBlob(id, blob, sequence, position = 0) {
+  if (sequence !== playback) return;
+  activeId = id;
+  setAudio(player, blob);
+  player.currentTime = position;
+  return startPlayer(sequence);
+}
+
+async function fetchWav(id, renew, signal) {
+  try {
+    const path = `history/${id}/${renew ? 'play' : 'wav'}`;
+    const response = await requestApi(path, renew ? 'POST' : 'GET', null, { signal });
+    return await response.blob();
+  } catch (error) {
+    if (error.status === 404) {
+      removeRow(id);
+      refreshHistory();
+    }
+    if (error.name !== 'AbortError') $('playError').textContent = error.message;
+  }
+}
+
+async function replay(id, sequence, renew) {
+  replayRequest = new AbortController();
+  pendingId = id;
+  const blob = await fetchWav(id, renew, replayRequest.signal);
+  if (sequence !== playback) return;
+  pendingId = null;
+  if (!blob) return;
+  if (renew) refreshHistory();
+  const row = rows.get(id);
+  const position = row && row.range.valueAsNumber < row.duration ? row.range.valueAsNumber : 0;
+  return playBlob(id, blob, sequence, position);
+}
+
+function togglePlayback(row) {
+  $('playError').textContent = '';
+  if (activeId === row.id && !player.ended) {
+    if (player.paused) startPlayer(playback);
+    else player.pause();
+  } else {
+    replay(row.id, stopPlayback(), true);
+  }
+}
+
+async function downloadWav(item) {
+  $('playError').textContent = '';
+  const blob = await fetchWav(item.id, false);
+  if (!blob) return;
+  const link = document.createElement('a');
+  link.download = `neutts-${item.voice}.wav`;
+  link.href = URL.createObjectURL(blob);
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+async function enableStreaming() {
+  if (!window.AudioContext || !window.ReadableStream || !('body' in Response.prototype)) return false;
+  try {
+    context ??= new AudioContext();
+    if (context.state === 'suspended') await context.resume();
+    return context.state === 'running';
+  } catch {
+    return false;
+  }
+}
+
+function schedule(encoded, nextTime) {
+  const bytes = Uint8Array.fromBase64 ? Uint8Array.fromBase64(encoded)
+    : Uint8Array.from(atob(encoded), char => char.charCodeAt(0));
+  const view = new DataView(bytes.buffer);
+  const buffer = context.createBuffer(1, bytes.length / 2, 24000);
+  const samples = buffer.getChannelData(0);
+  for (let i = 0; i < samples.length; i++) samples[i] = view.getInt16(2 * i, true) / 32768;
+  const source = context.createBufferSource();
+  source.buffer = buffer;
+  source.connect(context.destination);
+  source.onended = () => {
+    sources.delete(source);
+    if (!sources.size && player.paused) $('stop').hidden = true;
+  };
+  const when = Math.max(nextTime, context.currentTime + 0.02);
+  source.start(when);
+  sources.add(source);
+  $('stop').hidden = false;
+  return when + buffer.duration;
+}
+
+async function readStream(response, sequence) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let pending = '';
+  let nextTime = 0;
+  let id;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      pending += decoder.decode(value, { stream: !done });
+      const lines = pending.split('\n');
+      pending = lines.pop();
+      for (const line of lines) {
+        const event = JSON.parse(line);
+        if (event.error) throw new Error(event.error);
+        if (event.pcm && sequence === playback) nextTime = schedule(event.pcm, nextTime);
+        if (event.done) id = event.done;
+      }
+      if (done) break;
+    }
+    if (!id || pending) throw new Error('合成流中断，请重试。');
+  } catch (error) {
+    if (sequence === playback) stopPlayback();
+    reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+  if (sequence !== playback) return;
+  if (nextTime) streamId = id;
+  else await replay(id, sequence, false);
+}
+
+submit($('synthesize'), () => withSynthesis(async () => {
   const text = $('text').value.trim();
   if (!text) throw new Error('请输入要朗读的文本。');
-  const voice = selectedVoice();
-  const language = $('language').value;
+  const data = { voice: $('voice').value, text, language: $('language').value };
+  const sequence = stopPlayback();
   const label = $('generate').querySelector('span');
-  label.textContent = '正在合成…';
+  $('playError').textContent = '';
+  $('speechStatus').textContent = label.textContent = '正在合成…';
   try {
-    const wav = await speak(voice, text, language);
-    setAudio($('result'), wav);
-    $('downloadWav').href = $('result').src;
-    $('downloadWav').download = `neutts-${voice.id}.wav`;
-    $('downloadWav').hidden = false;
-    $('baseline').hidden = true;
-    $('resultName').textContent = `${voice.name} · ${languages[language][0]}`;
+    const headers = await enableStreaming() ? { Accept: 'application/x-ndjson' } : {};
+    const response = await requestApi('speech', 'POST', data, { headers });
+    if (response.headers.get('Content-Type').startsWith('audio/wav')) {
+      await playBlob(Number(response.headers.get('X-Speech-Id')), await response.blob(), sequence);
+    } else {
+      await readStream(response, sequence);
+    }
+    $('speechStatus').textContent = '合成完成';
+    refreshHistory();
+  } catch (error) {
+    $('speechStatus').textContent = '';
+    throw error;
   } finally {
     label.textContent = '合成语音';
   }
-});
+}));
 
 async function listen(voice) {
+  const sequence = stopPlayback();
   const player = $('preview');
   const message = $('audition').querySelector('.error');
   $('audition').hidden = false;
@@ -206,10 +485,13 @@ async function listen(voice) {
   message.textContent = '';
   $('previewName').textContent = `${voice.name} · 正在生成试听…`;
   try {
-    const wav = await speak(voice, languages[voice.language][1], voice.language);
-    setAudio(player, wav);
+    const wav = await withSynthesis(() => api('tts', 'POST', {
+      voice: voice.id, text: languages[voice.language][1], language: voice.language,
+    }));
     $('previewName').textContent = voice.name;
-    if (!$('libraryPage').hidden) {
+    if (session.signal.aborted) return;
+    setAudio(player, wav);
+    if (sequence === playback && !$('libraryPage').hidden) {
       try {
         await player.play();
       } catch (error) {
@@ -236,7 +518,6 @@ function renderVoices(selected = $('voice').value) {
     card.querySelector('.listen').onclick = () => listen(voice);
     card.querySelector('.choose').onclick = () => {
       selector.value = voice.id;
-      selector.onchange();
       showPage('speech');
       $('text').focus();
     };
@@ -251,7 +532,6 @@ function renderVoices(selected = $('voice').value) {
   }
   if (!$('mine').childElementCount) $('mine').textContent = '还没有自建音色，可上传音频或录制一段声音。';
   if (voices.some(v => v.id === selected)) selector.value = selected;
-  selector.onchange();
   updateSynthesisButtons();
 }
 
@@ -280,7 +560,10 @@ function change(operation, item) {
       if (token) renderTokens(await api('tokens'));
       else voices = voices.filter(voice => voice.id !== item.id);
     }
-    if (!token) renderVoices();
+    if (!token) {
+      renderVoices();
+      refreshHistory();
+    }
     $('action').close();
   });
   $('action').showModal();
@@ -458,8 +741,7 @@ $('record').onclick = async () => {
 };
 for (const button of document.querySelectorAll('.create')) {
   button.onclick = () => {
-    $('preview').pause();
-    $('result').pause();
+    stopPlayback();
     audioControls(false);
     $('newVoice').showModal();
   };
@@ -468,7 +750,21 @@ $('newVoice').onclose = () => {
   clearSource();
   $('voiceForm').reset();
 };
-window.addEventListener('pagehide', clearSource);
+function dispose() {
+  if (session.signal.aborted) return;
+  bearer = null;
+  historyRequest++;
+  clearInterval(clock);
+  session.abort();
+  stopPlayback();
+  context?.close();
+  setAudio($('preview'), null);
+  clearSource();
+}
+window.addEventListener('pagehide', dispose);
+window.addEventListener('pageshow', event => {
+  if (event.persisted) location.reload();
+});
 submit($('voiceForm'), async () => {
   const data = new FormData($('voiceForm'));
   if (!data.get('name').trim()) throw new Error('请输入音色名称。');

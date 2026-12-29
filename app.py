@@ -1,20 +1,30 @@
+import base64
 import hashlib
+import json
+import logging
 import os
 import secrets
 import sqlite3
+import time
+import wave
+from contextlib import closing, contextmanager
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Lock
+from threading import Lock, Thread
+from time import perf_counter
 
-from flask import Flask, Response, abort, g, request
+from flask import Flask, Response, abort, g, request, stream_with_context
 from waitress import serve
 from werkzeug.exceptions import HTTPException
 
-from engine import Engine
+from engine import Engine, check_text
 
 DATA = Path('/data')
 ADMIN_FILE = DATA / 'admin.token'
 app = Flask(__name__)
+app.logger.setLevel(logging.INFO)
+app.logger.propagate = False
 app.config.update(MAX_CONTENT_LENGTH=2 * 1024 * 1024, MAX_FORM_PARTS=8)
 app.json.ensure_ascii = False
 os.umask(0o077)
@@ -35,8 +45,37 @@ def db():
 
 @app.teardown_appcontext
 def close_db(_):
-    if 'db' in g:
-        g.db.close()
+    connection = g.pop('db', None)
+    if connection is not None:
+        connection.close()
+
+
+@contextmanager
+def write_transaction():
+    with db() as connection:
+        connection.execute('BEGIN IMMEDIATE')
+        yield connection
+
+
+DAY_US = 86_400_000_000
+
+
+def now_us():
+    return time.time_ns() // 1000
+
+
+def purge_expired():
+    db().execute('DELETE FROM speech_cache WHERE expires_at<=?', (now_us(),))
+
+
+def cleanup_loop():
+    while True:
+        time.sleep(60)
+        try:
+            with app.app_context():
+                purge_expired()
+        except sqlite3.Error:
+            app.logger.exception('清理过期音频失败')
 
 
 with app.app_context():
@@ -49,7 +88,14 @@ with app.app_context():
             id TEXT PRIMARY KEY, name TEXT NOT NULL, language TEXT NOT NULL,
             transcript TEXT NOT NULL, mtv BLOB NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS speech_cache (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, voice TEXT NOT NULL,
+            language TEXT NOT NULL, text TEXT NOT NULL, wav BLOB NOT NULL, expires_at INTEGER NOT NULL,
+            UNIQUE(scope,voice,language,text)
+        );
+        CREATE INDEX IF NOT EXISTS speech_expiry ON speech_cache(expires_at);
     ''')
+    purge_expired()
 
 engine = Engine(Path('/models'))
 builtins = {v['id']: v for v in engine.voices}
@@ -64,10 +110,13 @@ def authorize():
     scheme, _, token = request.headers.get('Authorization', '').partition(' ')
     if scheme.lower() == 'bearer' and token and token.isascii():
         if secrets.compare_digest(admin, token):
+            g.scope = 'api:admin'
             return
         digest = hashlib.sha256(token.encode()).digest()
-        if db().execute('SELECT 1 FROM tokens WHERE digest=?', (digest,)).fetchone():
+        row = db().execute('SELECT id FROM tokens WHERE digest=?', (digest,)).fetchone()
+        if row:
             if request.endpoint in ('list_voices', 'tts'):
+                g.scope = 'api:' + row['id']
                 return
             abort(403, '此操作需要管理员 Token。')
     abort(401, '请提供有效的 Bearer Token。')
@@ -138,8 +187,10 @@ def create_token():
 
 @app.delete('/api/tokens/<token_id>')
 def revoke(token_id):
-    if not db().execute('DELETE FROM tokens WHERE id=?', (token_id,)).rowcount:
-        abort(404, 'Token 不存在。')
+    with write_transaction() as connection:
+        if not connection.execute('DELETE FROM tokens WHERE id=?', (token_id,)).rowcount:
+            abort(404, 'Token 不存在。')
+        connection.execute('DELETE FROM speech_cache WHERE scope=?', ('api:' + token_id,))
     return '', 204
 
 
@@ -171,7 +222,9 @@ def edit_voice(voice_id):
     if voice_id in builtins:
         abort(403, '不能修改内置音色。')
     if request.method == 'DELETE':
-        result = db().execute('DELETE FROM voices WHERE id=?', (voice_id,))
+        with write_transaction() as connection:
+            result = connection.execute('DELETE FROM voices WHERE id=?', (voice_id,))
+            connection.execute('DELETE FROM speech_cache WHERE voice=?', (voice_id,))
     else:
         result = db().execute('UPDATE voices SET name=? WHERE id=?', (field('name', 48), voice_id))
     if not result.rowcount:
@@ -179,24 +232,160 @@ def edit_voice(voice_id):
     return '', 204
 
 
+CACHE_KEY = 'scope=? AND voice=? AND language=? AND text=?'
+
+
+def renew(where, params):
+    now = now_us()
+    return db().execute(f'''UPDATE speech_cache SET expires_at=? WHERE {where} AND expires_at>?
+                            RETURNING id,expires_at,wav''', (now + DAY_US, *params, now)).fetchone()
+
+
+def store(key, wav):
+    scope, voice_id, _, _ = key
+    with write_transaction() as connection:
+        if voice_id not in builtins and not connection.execute(
+                'SELECT 1 FROM voices WHERE id=?', (voice_id,)).fetchone():
+            abort(404, '音色不存在。')
+        if scope not in ('studio', 'api:admin') and not connection.execute(
+                'SELECT 1 FROM tokens WHERE id=?', (scope.removeprefix('api:'),)).fetchone():
+            abort(401, '请提供有效的 Bearer Token。')
+        now = now_us()
+        connection.execute(f'DELETE FROM speech_cache WHERE {CACHE_KEY} AND expires_at<=?', (*key, now))
+        return connection.execute('''INSERT INTO speech_cache(scope,voice,language,text,wav,expires_at)
+                                     VALUES(?,?,?,?,?,?)''', (*key, wav, now + DAY_US)).lastrowid
+
+
+@contextmanager
+def voice_source(voice_id):
+    if voice_id in builtins:
+        yield None, None, builtins[voice_id]['language']
+        return
+    voice = db().execute('SELECT language,transcript,mtv FROM voices WHERE id=?', (voice_id,)).fetchone()
+    if voice is None:
+        abort(404, '音色不存在。')
+    with TemporaryDirectory() as temp:
+        path = Path(temp) / 'voice.mtv'
+        path.write_bytes(voice['mtv'])
+        yield path, voice['transcript'], voice['language']
+
+
 @app.post('/api/tts')
 def tts():
+    return synthesize(g.scope)
+
+
+@app.post('/api/speech')
+def speech():
+    return synthesize('studio')
+
+
+NDJSON = 'application/x-ndjson'
+
+
+def wav_response(wav, item_id=None):
+    response = Response(wav, mimetype='audio/wav')
+    if item_id is not None:
+        response.headers['X-Speech-Id'] = str(item_id)
+    return response
+
+
+def log_speech(start, wav, wait=0, first=0):
+    app.logger.info('cache=%s wait_ms=%.1f first_pcm_ms=%.1f total_ms=%.1f audio_ms=%.1f',
+                    'miss' if first else 'hit', wait * 1000, first * 1000,
+                    (perf_counter() - start) * 1000, (len(wav) - 44) / 48)
+
+
+def generate(key, streaming, start):
+    _, voice_id, language, text = key
+    queued = perf_counter()
+    with inference:
+        wait = perf_counter() - queued
+        hit = renew(CACHE_KEY, key)
+        first = 0
+        if hit:
+            item_id, wav = hit['id'], hit['wav']
+        else:
+            output = BytesIO()
+            with voice_source(voice_id) as source, wave.open(output, 'wb') as writer:
+                writer.setparams((1, 2, 24000, 0, 'NONE', 'not compressed'))
+                with closing(engine.synthesize(voice_id, text, language, *source)) as chunks:
+                    for chunk in chunks:
+                        if not first:
+                            first = perf_counter() - start
+                        writer.writeframesraw(chunk)
+                        if streaming:
+                            yield chunk
+            wav = output.getvalue()
+            item_id = store(key, wav)
+    log_speech(start, wav, wait, first)
+    yield item_id, wav
+
+
+def stream_lines(results):
+    try:
+        with closing(results):
+            for result in results:
+                if isinstance(result, bytes):
+                    yield b'{"pcm":"' + base64.b64encode(result) + b'"}\n'
+                else:
+                    yield f'{{"done":{result[0]}}}\n'.encode()
+    except (ValueError, HTTPException) as exc:
+        message = exc.description if isinstance(exc, HTTPException) else str(exc)
+    except Exception:
+        app.logger.exception('流式合成失败')
+        message = '服务内部错误，请查看容器日志。'
+    else:
+        return
+    yield (json.dumps({'error': message}, ensure_ascii=False) + '\n').encode()
+
+
+def synthesize(scope):
+    start = perf_counter()
     voice_id, text = field('voice', 48), field('text', 300)
-    voice = builtins.get(voice_id)
-    with TemporaryDirectory() as temp:
-        path = transcript = None
-        if voice is None:
-            voice = db().execute('SELECT language,transcript,mtv FROM voices WHERE id=?', (voice_id,)).fetchone()
-            if voice is None:
-                abort(404, '音色不存在。')
-            transcript = voice['transcript']
-            path = Path(temp) / 'voice.mtv'
-            path.write_bytes(voice['mtv'])
-        language = field('language', 8, voice['language'])
-        with inference:
-            wav = engine.synthesize(voice_id, text, language, path, transcript, voice['language'])
-    return Response(wav, mimetype='audio/wav')
+    voice = builtins.get(voice_id) or db().execute('SELECT language FROM voices WHERE id=?', (voice_id,)).fetchone()
+    if voice is None:
+        abort(404, '音色不存在。')
+    language = field('language', 8, voice['language'])
+    check_text(text, language)
+    key = scope, voice_id, language, text
+    studio = scope == 'studio'
+    hit = renew(CACHE_KEY, key)
+    if hit:
+        item_id, wav = hit['id'], hit['wav']
+        log_speech(start, wav)
+    else:
+        streaming = studio and request.headers.get('Accept') == NDJSON
+        results = generate(key, streaming, start)
+        if streaming:
+            return Response(stream_with_context(stream_lines(results)), mimetype=NDJSON)
+        (item_id, wav), = results
+    return wav_response(wav, item_id if studio else None)
+
+
+@app.get('/api/history')
+def history():
+    now = now_us()
+    rows = db().execute('''SELECT id,voice,language,text,expires_at,(length(wav)-44)/48000.0 AS duration
+                           FROM speech_cache WHERE scope='studio' AND expires_at>?
+                           ORDER BY expires_at DESC,id DESC''', (now,))
+    return {'now': now, 'items': [dict(row) for row in rows]}
+
+
+@app.post('/api/history/<int:item_id>/play')
+@app.get('/api/history/<int:item_id>/wav')
+def replay(item_id):
+    where = "scope='studio' AND id=?"
+    if request.method == 'POST':
+        row = renew(where, (str(item_id),))
+    else:
+        row = db().execute(f'SELECT wav FROM speech_cache WHERE {where} AND expires_at>?',
+                           (str(item_id), now_us())).fetchone()
+    if row is None:
+        abort(404, '合成结果不存在或已过期。')
+    return wav_response(row['wav'], item_id)
 
 
 if __name__ == '__main__':
+    Thread(target=cleanup_loop, daemon=True).start()
     serve(app, host='0.0.0.0', port=8000, max_request_body_size=3 * 1024 * 1024)

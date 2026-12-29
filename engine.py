@@ -1,5 +1,8 @@
 import json
+import os
 import warnings
+from collections.abc import Iterator
+from contextlib import closing
 from importlib.resources import files
 from io import BytesIO
 from pathlib import Path
@@ -12,7 +15,7 @@ from neutts import NeuTTSMini
 _LANGUAGES = {"zh", "en", "fr", "de", "es", "pt", "it", "ko", "ja"}
 
 
-def _check_text(text: str | None, language: str) -> None:
+def check_text(text: str | None, language: str) -> None:
     if language not in _LANGUAGES:
         raise ValueError("不支持该语言。")
     if not text or not text.strip() or "\x00" in text:
@@ -43,7 +46,8 @@ class Engine:
                     "config.json", "japanese/sys.dic")
         if not all((self._models / name).is_file() for name in required):
             raise ValueError("本地模型文件不完整，请检查模型目录。")
-        self._tts = NeuTTSMini(backbone_repo=str(self._models), neural_engine="off", telemetry=False)
+        self._tts = NeuTTSMini(backbone_repo=str(self._models), neural_engine="off", telemetry=False,
+                                n_threads=int(os.environ.get("NEUTTS_THREADS", "3")))
         catalog = files("neutts").joinpath("voices", "voices.json")
         self.voices = [
             {"id": key, "name": key.capitalize(), "language": info["language"], "builtin": True}
@@ -52,7 +56,7 @@ class Engine:
         ]
 
     def clone(self, voice_id: str, wav: bytes, transcript: str, language: str, path: Path) -> None:
-        _check_text(transcript, language)
+        check_text(transcript, language)
         recording = _recording(wav)
         try:
             self._tts.add_voice(voice_id, recording, transcript, language, save_as=path)
@@ -63,13 +67,13 @@ class Engine:
     def synthesize(
         self, voice_id: str, text: str, language: str, path: Path | None,
         transcript: str | None, voice_language: str,
-    ) -> bytes:
-        _check_text(text, language)
+    ) -> Iterator[bytes]:
+        check_text(text, language)
         if path is None:
             if not any(voice["id"] == voice_id for voice in self.voices):
                 raise ValueError("未找到该内置音色。")
         else:
-            _check_text(transcript, voice_language)
+            check_text(transcript, voice_language)
             try:
                 self._tts.add_voice(voice_id, path, transcript, voice_language)
             except (ValueError, RuntimeError, OSError):
@@ -77,7 +81,14 @@ class Engine:
         try:
             with warnings.catch_warnings():
                 warnings.filterwarnings("error", message="the audio stopped at the 30 s limit", category=UserWarning)
-                samples = self._tts.infer(text, speaker=voice_id, language=language)
+                produced = False
+                with closing(self._tts.infer_stream(text, speaker=voice_id, language=language)) as stream:
+                    for samples in stream:
+                        if samples.size:
+                            produced = True
+                            yield np.clip(samples * 32768, -32768, 32767).astype('<i2').tobytes()
+                if not produced:
+                    raise ValueError
         except UserWarning:
             raise ValueError("语音超过单次 30 秒上限，请分段合成。") from None
         except (ValueError, RuntimeError, OSError):
@@ -85,7 +96,3 @@ class Engine:
         finally:
             if path is not None:
                 self._tts.remove_voice(voice_id)
-
-        output = BytesIO()
-        sf.write(output, samples, self._tts.sample_rate, format="WAV", subtype="PCM_16")
-        return output.getvalue()

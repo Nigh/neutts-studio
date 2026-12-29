@@ -3,6 +3,8 @@ services:
     image: neutts-studio:local
     build: .
     restart: unless-stopped
+    environment:
+      NEUTTS_THREADS: "${NEUTTS_THREADS:-3}"
     ports:
       - "127.0.0.1:${STUDIO_PORT:-8765}:8000"
     volumes:

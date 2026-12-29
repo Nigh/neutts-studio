@@ -77,12 +77,28 @@
             <button class="primary" id="generate"><svg aria-hidden="true"><use href="#wave"/></svg><span>合成语音</span></button>
           </div>
         </form>
-        <div class="panel output row">
-          <div><h2>合成结果</h2><small id="resultName" role="status">合成后可试听或下载 WAV</small></div>
-          <div class="baseline" aria-hidden="true" id="baseline"></div>
-          <audio id="result" aria-label="合成结果" controls hidden></audio>
-          <a class="button" id="downloadWav" hidden download="neutts.wav"><svg aria-hidden="true"><use href="#download"/></svg>下载 WAV</a>
-        </div>
+        <section class="panel recent" aria-labelledby="recentTitle">
+          <div class="row">
+            <div><h2 id="recentTitle">最近合成</h2><small id="speechStatus" role="status"></small></div>
+            <button id="stop" hidden>停止播放</button>
+          </div>
+          <p id="historyError" class="error" role="alert"></p>
+          <p id="playError" class="error" role="alert"></p>
+          <p id="empty" hidden>最近 24 小时暂无合成记录</p>
+          <div id="history"></div>
+        </section>
+        <template id="historyRow">
+          <article>
+            <div class="row"><h3></h3><small class="expiry"></small></div>
+            <p></p>
+            <div class="row controls">
+              <button class="toggle">播放</button>
+              <input type="range" min="0" step="0.01" value="0">
+              <small class="elapsed"></small>
+              <button class="download quiet"><svg aria-hidden="true"><use href="#download"/></svg>下载 WAV</button>
+            </div>
+          </article>
+        </template>
       </section>
 
       <section id="libraryPage" hidden>
