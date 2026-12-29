@@ -122,7 +122,11 @@
       </section>
 
       <section id="tokensPage" hidden>
-        <div class="title"><h1>API Token</h1><p>仅可查看音色列表和合成语音。每个应用建议使用独立的 Token。</p></div>
+        <div class="title">
+          <div class="row"><h1>API Token</h1><button id="changeLogin" aria-haspopup="dialog">修改登录 Token</button></div>
+          <small id="loginStatus" role="status"></small>
+          <p>API Token 仅可查看音色列表和合成语音。每个应用建议使用独立的 Token。</p>
+        </div>
         <div class="panel tokens">
           <form id="addToken" class="row">
             <label for="tokenName">Token 名称</label><input id="tokenName" required maxlength="48" placeholder="例如：播客工具">
@@ -169,6 +173,25 @@
       <label id="renameLabel">音色名称<input required maxlength="48" id="newName"></label>
       <p class="error" role="alert"></p>
       <div class="row footer"><button type="button" class="cancel">取消</button><button id="confirm"></button></div>
+    </form>
+  </dialog>
+  <dialog id="loginSettings" aria-labelledby="loginTitle">
+    <form id="loginForm" method="post" class="stack">
+      <h2 id="loginTitle">修改登录 Token</h2>
+      <p>请先保存新 Token。提交后旧登录 Token 立即失效，已创建的 API Token 不受影响。</p>
+      <label>当前登录 Token<input id="currentLogin" type="password" autocomplete="current-password" required autofocus></label>
+      <div>
+        <div class="row">
+          <label for="newLogin">新登录 Token</label>
+          <div><button class="quiet" type="button" id="randomLogin">随机生成</button><button class="quiet" type="button" id="copyLogin">复制</button></div>
+        </div>
+        <input id="newLogin" type="password" autocomplete="new-password" aria-describedby="loginHint" required>
+        <small id="loginHint">32–128 位，限英文字母、数字和半角符号，不含空格，不能以 tts_ 开头。</small>
+        <small id="copyStatus" role="status"></small>
+      </div>
+      <label>确认新登录 Token<input id="confirmLogin" type="password" autocomplete="new-password" required></label>
+      <p class="error" role="alert"></p>
+      <div class="row footer"><button type="button" class="cancel">取消</button><button class="primary">保存修改</button></div>
     </form>
   </dialog>
   <dialog id="secret" aria-labelledby="secretTitle">

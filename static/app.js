@@ -107,6 +107,46 @@ $('logout').onclick = () => {
   location.reload();
 };
 
+const loginSettings = $('loginSettings');
+$('changeLogin').onclick = () => {
+  $('loginStatus').textContent = '';
+  loginSettings.showModal();
+};
+$('randomLogin').onclick = () => {
+  const input = $('newLogin');
+  input.value = 'admin_' + Array.from(crypto.getRandomValues(new Uint8Array(32)), n => n.toString(16).padStart(2, '0')).join('');
+  $('confirmLogin').value = '';
+  $('copyStatus').textContent = '已生成，请复制并妥善保存。';
+};
+$('newLogin').oninput = () => { $('copyStatus').textContent = ''; };
+$('copyLogin').onclick = async () => {
+  const input = $('newLogin');
+  if (!input.value) return input.focus();
+  try {
+    await navigator.clipboard.writeText(input.value);
+    $('copyStatus').textContent = '已复制新 Token。';
+  } catch {
+    input.type = 'text';
+    input.focus();
+    input.select();
+    $('copyStatus').textContent = '请手动复制选中的新 Token。';
+  }
+};
+$('newLogin').onblur = () => { $('newLogin').type = 'password'; };
+loginSettings.onclose = () => {
+  $('loginForm').reset();
+  $('copyStatus').textContent = '';
+  loginSettings.querySelector('.error').textContent = '';
+};
+submit($('loginForm'), async () => {
+  const next = $('newLogin').value;
+  if (next !== $('confirmLogin').value) throw new Error('两次输入的新 Token 不一致。');
+  await api('admin/token', 'PUT', { current: $('currentLogin').value, new: next });
+  bearer = next;
+  loginSettings.close();
+  $('loginStatus').textContent = '登录 Token 已修改。当前页面已切换到新 Token，其他页面需重新登录。';
+});
+
 for (const button of document.querySelectorAll('[data-copy]')) {
   button.onclick = async () => {
     const target = $(button.dataset.copy);

@@ -2,6 +2,7 @@
 import base64
 import io
 import json
+import secrets
 import warnings
 import wave
 from concurrent.futures import ThreadPoolExecutor
@@ -21,6 +22,23 @@ user = {'Authorization': 'Bearer ' + created['token']}
 assert created['token'] not in client.get('/api/tokens', headers=root).text
 assert client.get('/api/tokens', headers=user).status_code == 403
 assert client.post('/api/voices', headers=user).status_code == 403
+old = ADMIN_FILE.read_text().strip()
+replacement = 'admin_' + secrets.token_urlsafe(32)
+change = {'current': old, 'new': replacement}
+path = '/api/admin/token'
+assert client.put(path, json=change).status_code == 401
+assert client.put(path, headers=user, json=change).status_code == 403
+assert client.put(path, headers=root, json={**change, 'current': 'wrong'}).status_code == 403
+for invalid in [old, created['token'], 'a'*31, 'a'*129, ' ' + replacement, replacement + '\n', '中'*32]:
+    assert client.put(path, headers=root, json={**change, 'new': invalid}).status_code == 400
+with patch('app.os.replace', side_effect=OSError('disk full')):
+    assert client.put(path, headers=root, json=change).status_code == 500
+assert ADMIN_FILE.read_text().strip() == old
+assert client.put(path, headers=root, json=change).status_code == 204
+assert client.get('/api/tokens', headers=root).status_code == 401
+assert ADMIN_FILE.read_text().strip() == replacement and ADMIN_FILE.stat().st_mode & 0o777 == 0o600
+root = {'Authorization': 'Bearer ' + replacement}
+assert client.get('/api/tokens', headers=root).status_code == 200
 assert client.delete('/api/voices/mei', headers=root).status_code == 403
 voices = client.get('/api/voices', headers=user).get_json()
 assert {v['language'] for v in voices} == {'zh', 'en', 'fr', 'it', 'es', 'pt', 'de', 'ja', 'ko'}

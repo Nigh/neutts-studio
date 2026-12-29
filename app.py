@@ -31,6 +31,7 @@ os.umask(0o077)
 if not ADMIN_FILE.exists():
     with ADMIN_FILE.open('x') as f:
         f.write('admin_' + secrets.token_urlsafe(32) + '\n')
+admin_lock = Lock()
 admin = ADMIN_FILE.read_text().strip()
 if len(admin) < 32 or not admin.isascii():
     raise RuntimeError('管理员密钥文件损坏，请更换 /data/admin.token 后重启。')
@@ -109,9 +110,11 @@ def authorize():
         return
     scheme, _, token = request.headers.get('Authorization', '').partition(' ')
     if scheme.lower() == 'bearer' and token and token.isascii():
-        if secrets.compare_digest(admin, token):
-            g.scope = 'api:admin'
-            return
+        with admin_lock:
+            if secrets.compare_digest(admin, token):
+                g.scope = 'api:admin'
+                g.admin_token = token
+                return
         digest = hashlib.sha256(token.encode()).digest()
         row = db().execute('SELECT id FROM tokens WHERE digest=?', (digest,)).fetchone()
         if row:
@@ -168,6 +171,34 @@ def home():
 @app.get('/health')
 def health():
     return {'status': 'ok'}
+
+
+@app.put('/api/admin/token')
+def change_admin_token():
+    global admin
+    body = request.get_json()
+    if not isinstance(body, dict):
+        abort(400, '请提供当前和新的登录 Token。')
+    current, new = body.get('current'), body.get('new')
+    if not isinstance(current, str) or not current.isascii() or not secrets.compare_digest(current, g.admin_token):
+        abort(403, '当前登录 Token 不正确。')
+    if not isinstance(new, str) or not 32 <= len(new) <= 128 or not all('!' <= c <= '~' for c in new):
+        abort(400, '新 Token 必须为 32–128 个可见 ASCII 字符，不能包含空格。')
+    if new.startswith('tts_') or secrets.compare_digest(new, current):
+        abort(400, '新 Token 不能与当前 Token 相同，也不能以 tts_ 开头。')
+    with admin_lock:
+        if not secrets.compare_digest(admin, current):
+            abort(401, '登录 Token 已更改，请重新登录。')
+        # Replace on the same volume so a failed write leaves the old login usable.
+        with TemporaryDirectory(dir=DATA) as directory:
+            path = Path(directory) / 'admin.token'
+            with path.open('x', encoding='ascii') as tmp:
+                tmp.write(new + '\n')
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(path, ADMIN_FILE)
+            admin = new
+    return '', 204
 
 
 @app.get('/api/tokens')
