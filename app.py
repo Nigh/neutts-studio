@@ -129,7 +129,7 @@ def login():
                            (session_digest(g.admin_token, key),))
     response = Response(status=204)
     response.set_cookie('neutts_session', key, max_age=2592000, path='/api/', httponly=True,
-                        samesite='Strict', secure=request.is_secure or request.headers.get('X-Forwarded-Proto') == 'https')
+                        samesite='Strict', secure=request.is_secure)
     return response
 
 
@@ -469,4 +469,6 @@ def replay(item_id):
 
 if __name__ == '__main__':
     Thread(target=cleanup_loop, daemon=True).start()
-    serve(app, host='0.0.0.0', port=8000, max_request_body_size=3 * 1024 * 1024)
+    # Compose exposes Waitress only on loopback. Accept only the proxy's TLS scheme.
+    serve(app, host='0.0.0.0', port=8000, max_request_body_size=3 * 1024 * 1024,
+          trusted_proxy='*', trusted_proxy_headers={'x-forwarded-proto'})
