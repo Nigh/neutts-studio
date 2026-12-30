@@ -6,6 +6,8 @@
 
 ![NeuTTS Studio 语音合成界面，最近合成中依次展示 Mei 中文、Haruka 日语和 Amelia 英语录音及播放、下载控件](docs/studio.png)
 
+**三语试听**：[中文 · Mei](https://cdn.jsdelivr.net/gh/Nigh/neutts-studio@main/docs/audio/zh.mp3) · [日语 · Haruka](https://cdn.jsdelivr.net/gh/Nigh/neutts-studio@main/docs/audio/ja.mp3) · [英语 · Amelia](https://cdn.jsdelivr.net/gh/Nigh/neutts-studio@main/docs/audio/en.mp3)
+
 ## Docker Compose 部署
 
 准备 Git、Docker 和 Docker Compose v2。以下命令适用于 Linux x86-64 容器环境。首次构建需要联网下载 Python 依赖、模型和日语词典。构建过程会校验模型文件，运行时可离线合成，宿主机无需安装 Python。
