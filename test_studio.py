@@ -24,22 +24,39 @@ assert created['token'] not in client.get('/api/tokens', headers=root).text
 assert client.get('/api/tokens', headers=user).status_code == 403
 assert client.post('/api/voices', headers=user).status_code == 403
 old = ADMIN_FILE.read_text().strip()
-replacement = 'admin_' + secrets.token_urlsafe(32)
+session = {'Authorization': 'Session'}
+assert client.post('/api/session', headers=user).status_code == 403
+for _ in range(2):
+    response = client.post('/api/session', headers=root, base_url='https://localhost')
+    assert response.status_code == 204
+    assert all(flag in response.headers['Set-Cookie'] for flag in ['HttpOnly', 'Secure', 'SameSite=Strict'])
+    cookie = client.get_cookie('neutts_session', path='/api/')
+    tokens = client.get('/api/tokens', headers=session).json
+    assert [row['id'] for row in tokens] == [created['id']]
+    assert client.get('/api/tokens').status_code == 401
+    assert client.get('/api/tokens', headers=user).status_code == 403
+    assert client.delete('/api/session', headers=session).status_code == 204
+    client.set_cookie(cookie.key, cookie.value, path=cookie.path)
+    assert client.get('/api/tokens', headers=session).status_code == 401
+assert client.post('/api/session', headers=root).status_code == 204
+replacement = secrets.token_hex(6)
 change = {'current': old, 'new': replacement}
 path = '/api/admin/token'
 assert client.put(path, json=change).status_code == 401
 assert client.put(path, headers=user, json=change).status_code == 403
 assert client.put(path, headers=root, json={**change, 'current': 'wrong'}).status_code == 403
-for invalid in [old, created['token'], 'a'*31, 'a'*129, ' ' + replacement, replacement + '\n', '中'*32]:
+for invalid in [old, created['token'], 'a'*11, 'a'*129, ' ' + replacement, replacement + '\n', '中'*32]:
     assert client.put(path, headers=root, json={**change, 'new': invalid}).status_code == 400
 with patch('app.os.replace', side_effect=OSError('disk full')):
     assert client.put(path, headers=root, json=change).status_code == 500
 assert ADMIN_FILE.read_text().strip() == old
-assert client.put(path, headers=root, json=change).status_code == 204
+assert client.get('/api/tokens', headers=session).json == tokens
+assert client.put(path, headers=session, json=change).status_code == 204
+assert client.get('/api/tokens', headers=session).status_code == 401
 assert client.get('/api/tokens', headers=root).status_code == 401
 assert ADMIN_FILE.read_text().strip() == replacement and ADMIN_FILE.stat().st_mode & 0o777 == 0o600
 root = {'Authorization': 'Bearer ' + replacement}
-assert client.get('/api/tokens', headers=root).status_code == 200
+assert client.get('/api/tokens', headers=root).json == tokens
 assert client.delete('/api/voices/mei', headers=root).status_code == 403
 voices = client.get('/api/voices', headers=user).get_json()
 assert {v['language'] for v in voices} == {'zh', 'en', 'fr', 'it', 'es', 'pt', 'de', 'ja', 'ko'}

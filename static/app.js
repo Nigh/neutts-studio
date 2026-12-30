@@ -36,14 +36,13 @@ for (let i = 0; i < 66; i++) {
   pen.stroke();
 }
 
-let bearer;
 let voices = [];
 let synthesizing = false;
 
 const session = new AbortController();
 
 async function requestApi(path, method = 'GET', data, options = {}) {
-  const headers = { ...options.headers, Authorization: `Bearer ${bearer}` };
+  const headers = { Authorization: 'Session', ...options.headers };
   if (data && !(data instanceof FormData)) {
     headers['Content-Type'] = 'application/json';
     data = JSON.stringify(data);
@@ -58,6 +57,7 @@ async function requestApi(path, method = 'GET', data, options = {}) {
     throw new Error('无法连接服务，请检查网络和服务状态。');
   }
   if (!response.ok) {
+    if (response.status === 401 && !$('studio').hidden) location.reload();
     const detail = await response.json().catch(() => null);
     const error = new Error(detail?.error || `请求失败（${response.status}）`);
     error.status = response.status;
@@ -90,8 +90,11 @@ function submit(form, task, error = form.querySelector('.error')) {
   };
 }
 
-submit($('login'), async () => {
-  bearer = $('admin').value.trim();
+function login(token) {
+  return requestApi('session', 'POST', null, { headers: { Authorization: `Bearer ${token}` } });
+}
+
+async function openStudio() {
   renderTokens(await api('tokens'));
   voices = await api('voices');
   renderVoices('mei');
@@ -101,10 +104,20 @@ submit($('login'), async () => {
   $('text').focus();
   refreshHistory();
   clock = setInterval(tick, 1000);
+}
+
+submit($('login'), async () => {
+  await login($('admin').value.trim());
+  await openStudio();
 });
-$('logout').onclick = () => {
-  dispose();
-  location.reload();
+$('logout').onclick = async () => {
+  try {
+    await api('session', 'DELETE');
+    dispose();
+    location.reload();
+  } catch (error) {
+    alert(`退出失败：${error.message}`);
+  }
 };
 
 const loginSettings = $('loginSettings');
@@ -142,9 +155,13 @@ submit($('loginForm'), async () => {
   const next = $('newLogin').value;
   if (next !== $('confirmLogin').value) throw new Error('两次输入的新 Token 不一致。');
   await api('admin/token', 'PUT', { current: $('currentLogin').value, new: next });
-  bearer = next;
   loginSettings.close();
-  $('loginStatus').textContent = '登录 Token 已修改。当前页面已切换到新 Token，其他页面需重新登录。';
+  try {
+    await login(next);
+    $('loginStatus').textContent = '登录 Token 已修改，其他浏览器需重新登录。';
+  } catch {
+    location.reload();
+  }
 });
 
 for (const button of document.querySelectorAll('[data-copy]')) {
@@ -792,7 +809,6 @@ $('newVoice').onclose = () => {
 };
 function dispose() {
   if (session.signal.aborted) return;
-  bearer = null;
   historyRequest++;
   clearInterval(clock);
   session.abort();
@@ -815,4 +831,10 @@ submit($('voiceForm'), async () => {
   voices.unshift(voice);
   renderVoices(voice.id);
   $('newVoice').close();
+});
+
+openStudio().catch(error => {
+  $('gate').hidden = false;
+  if (error.status !== 401) $('login').querySelector('.error').textContent = error.message;
+  $('admin').focus();
 });

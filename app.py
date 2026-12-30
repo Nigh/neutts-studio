@@ -33,7 +33,7 @@ if not ADMIN_FILE.exists():
         f.write('admin_' + secrets.token_urlsafe(32) + '\n')
 admin_lock = Lock()
 admin = ADMIN_FILE.read_text().strip()
-if len(admin) < 32 or not admin.isascii():
+if len(admin) < 12 or not admin.isascii():
     raise RuntimeError('管理员密钥文件损坏，请更换 /data/admin.token 后重启。')
 
 
@@ -81,6 +81,9 @@ def cleanup_loop():
 
 with app.app_context():
     db().executescript('''
+        CREATE TABLE IF NOT EXISTS sessions (
+            digest BLOB PRIMARY KEY, expires INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS tokens (
             id TEXT PRIMARY KEY, name TEXT NOT NULL, digest BLOB UNIQUE NOT NULL,
             prefix TEXT NOT NULL, created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
@@ -112,11 +115,49 @@ builtins = {v['id']: v for v in engine.voices}
 inference = Lock()
 
 
+def session_digest(token, key):
+    # Bind sessions to the current login token, including changes made while offline.
+    return hashlib.sha256(token.encode() + b'\0' + key.encode()).digest()
+
+
+@app.post('/api/session')
+def login():
+    key = secrets.token_urlsafe(32)
+    with write_transaction() as connection:
+        connection.execute('DELETE FROM sessions WHERE expires<=unixepoch()')
+        connection.execute('INSERT INTO sessions VALUES(?,unixepoch()+2592000)',
+                           (session_digest(g.admin_token, key),))
+    response = Response(status=204)
+    response.set_cookie('neutts_session', key, max_age=2592000, path='/api/', httponly=True,
+                        samesite='Strict', secure=request.is_secure or request.headers.get('X-Forwarded-Proto') == 'https')
+    return response
+
+
+@app.delete('/api/session')
+def logout():
+    key = request.cookies.get('neutts_session')
+    if key:
+        db().execute('DELETE FROM sessions WHERE digest=?', (session_digest(g.admin_token, key),))
+    response = Response(status=204)
+    response.delete_cookie('neutts_session', path='/api/')
+    return response
+
+
 @app.before_request
 def authorize():
     if not request.path.startswith('/api/'):
         return
-    scheme, _, token = request.headers.get('Authorization', '').partition(' ')
+    auth = request.headers.get('Authorization', '')
+    # Never accept ambient cookies alone: cross-origin forms cannot set Authorization.
+    if auth == 'Session' and request.endpoint != 'login':
+        key = request.cookies.get('neutts_session')
+        with admin_lock:
+            if key and db().execute('SELECT 1 FROM sessions WHERE digest=? AND expires>unixepoch()',
+                                    (session_digest(admin, key),)).fetchone():
+                g.scope = 'api:admin'
+                g.admin_token = admin
+                return
+    scheme, _, token = auth.partition(' ')
     if scheme.lower() == 'bearer' and token and token.isascii():
         with admin_lock:
             if secrets.compare_digest(admin, token):
@@ -190,8 +231,8 @@ def change_admin_token():
     current, new = body.get('current'), body.get('new')
     if not isinstance(current, str) or not current.isascii() or not secrets.compare_digest(current, g.admin_token):
         abort(403, '当前登录 Token 不正确。')
-    if not isinstance(new, str) or not 32 <= len(new) <= 128 or not all('!' <= c <= '~' for c in new):
-        abort(400, '新 Token 必须为 32–128 个可见 ASCII 字符，不能包含空格。')
+    if not isinstance(new, str) or not 12 <= len(new) <= 128 or not all('!' <= c <= '~' for c in new):
+        abort(400, '新 Token 必须为 12–128 个可见 ASCII 字符，不能包含空格。')
     if new.startswith('tts_') or secrets.compare_digest(new, current):
         abort(400, '新 Token 不能与当前 Token 相同，也不能以 tts_ 开头。')
     with admin_lock:
@@ -204,8 +245,10 @@ def change_admin_token():
                 tmp.write(new + '\n')
                 tmp.flush()
                 os.fsync(tmp.fileno())
-            os.replace(path, ADMIN_FILE)
-            admin = new
+            with write_transaction() as connection:
+                connection.execute('DELETE FROM sessions')
+                os.replace(path, ADMIN_FILE)
+                admin = new
     return '', 204
 
 
